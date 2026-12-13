@@ -1,0 +1,507 @@
+--!strict
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+
+-- false = everyone gets the menu and features, true = owner/admins only
+local OWNER_ONLY = false
+local EXTRA_ADMIN_IDS: { number } = { 4316694293 }
+
+-- Default keybinds (rebindable in the menu). Keyboard keys or MouseButton2/3.
+local binds: { [string]: any } = {
+	Highlight = Enum.KeyCode.H,
+	AimToggle = Enum.KeyCode.J,
+	AimHold = Enum.KeyCode.LeftShift,
+	Menu = Enum.KeyCode.RightShift,
+}
+
+-- Aim assist settings
+local FOV_RADIUS = 160 -- pixels from screen center
+local STRENGTHS = {
+	{ name = "Low", value = 0.08 },
+	{ name = "Medium", value = 0.18 },
+	{ name = "High", value = 0.35 },
+	{ name = "Extreme", value = 1.0 }, -- hard lock
+}
+
+local localPlayer = Players.LocalPlayer
+
+local function isOwner(): boolean
+	if table.find(EXTRA_ADMIN_IDS, localPlayer.UserId) then
+		return true
+	end
+	if game.CreatorType == Enum.CreatorType.User then
+		return localPlayer.UserId == game.CreatorId
+	end
+	local ok, rank = pcall(function()
+		return localPlayer:GetRankInGroup(game.CreatorId)
+	end)
+	return ok and rank == 255
+end
+
+if OWNER_ONLY and not isOwner() then
+	return -- only used when OWNER_ONLY is true
+end
+
+local playerGui = localPlayer:WaitForChild("PlayerGui")
+
+---------------------------------------------------------------------
+-- Highlight logic
+---------------------------------------------------------------------
+local folder = Instance.new("Folder")
+folder.Name = "PlayerHighlights"
+folder.Parent = playerGui
+
+local highlightEnabled = false
+local conns: { RBXScriptConnection } = {}
+
+local function trackTarget(target: Player)
+	if target == localPlayer then return end
+
+	local function apply(char: Model)
+		local old = folder:FindFirstChild(tostring(target.UserId))
+		if old then old:Destroy() end
+
+		local h = Instance.new("Highlight")
+		h.Name = tostring(target.UserId)
+		h.Adornee = char
+		h.FillColor = Color3.fromRGB(255, 60, 60)
+		h.FillTransparency = 0.5
+		h.OutlineColor = Color3.new(1, 1, 1)
+		h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+		h.Parent = folder
+	end
+
+	if target.Character then
+		apply(target.Character)
+	end
+	table.insert(conns, target.CharacterAdded:Connect(apply))
+end
+
+local function startHighlights()
+	for _, p in Players:GetPlayers() do
+		trackTarget(p)
+	end
+	table.insert(conns, Players.PlayerAdded:Connect(trackTarget))
+	table.insert(conns, Players.PlayerRemoving:Connect(function(p)
+		local h = folder:FindFirstChild(tostring(p.UserId))
+		if h then h:Destroy() end
+	end))
+end
+
+local function stopHighlights()
+	for _, c in conns do
+		c:Disconnect()
+	end
+	table.clear(conns)
+	folder:ClearAllChildren()
+end
+
+---------------------------------------------------------------------
+-- Aim assist logic
+---------------------------------------------------------------------
+local aimEnabled = false
+local aimHeld = false
+local strengthIndex = 2
+local targetMode = "Head" -- "Head" or "Body"
+local teamCheck = true -- ignore teammates (on by default)
+
+local function isTeammate(p: Player): boolean
+	-- Only counts as a teammate if you're actually on a team and share it.
+	-- In games without teams, nobody is skipped.
+	return localPlayer.Team ~= nil and p.Team == localPlayer.Team
+end
+
+local function findAimPart(char: Model): BasePart?
+	local name = if targetMode == "Head" then "Head" else "HumanoidRootPart"
+	local part = char:FindFirstChild(name)
+	if part and part:IsA("BasePart") then
+		return part
+	end
+	return nil
+end
+
+local function getTarget(): BasePart?
+	local cam = workspace.CurrentCamera
+	if not cam then return nil end
+
+	local center = cam.ViewportSize / 2
+	local origin = cam.CFrame.Position
+
+	local filter: { Instance } = {}
+	if localPlayer.Character then
+		table.insert(filter, localPlayer.Character)
+	end
+	local rp = RaycastParams.new()
+	rp.FilterType = Enum.RaycastFilterType.Exclude
+	rp.FilterDescendantsInstances = filter
+
+	local best: BasePart? = nil
+	local bestDist = FOV_RADIUS
+
+	for _, p in Players:GetPlayers() do
+		if p == localPlayer then continue end
+		if teamCheck and isTeammate(p) then continue end -- team check
+
+		local char = p.Character
+		if not char then continue end
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		local part = findAimPart(char)
+		if not hum or not part or hum.Health <= 0 then continue end
+
+		local screenPos, onScreen = cam:WorldToViewportPoint(part.Position)
+		if not onScreen then continue end
+
+		local d = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
+		if d >= bestDist then continue end
+
+		-- line of sight: nothing solid between camera and target
+		local result = workspace:Raycast(origin, part.Position - origin, rp)
+		if result and not result.Instance:IsDescendantOf(char) then continue end
+
+		best, bestDist = part, d
+	end
+
+	return best
+end
+
+RunService:BindToRenderStep("PlayerAimAssist", Enum.RenderPriority.Camera.Value + 1, function(dt)
+	if not aimEnabled or not aimHeld then return end
+	local cam = workspace.CurrentCamera
+	if not cam then return end
+
+	local target = getTarget()
+	if not target then return end
+
+	local goal = CFrame.lookAt(cam.CFrame.Position, target.Position)
+	local strength = STRENGTHS[strengthIndex].value
+	if strength >= 1 then
+		cam.CFrame = goal -- Extreme: hard lock
+	else
+		local alpha = 1 - (1 - strength) ^ (dt * 60)
+		cam.CFrame = cam.CFrame:Lerp(goal, alpha)
+	end
+end)
+
+---------------------------------------------------------------------
+-- GUI helpers
+---------------------------------------------------------------------
+local function round(obj: GuiObject, radius: number)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, radius)
+	c.Parent = obj
+end
+
+local function makeLabel(parent: Instance, text: string, size: UDim2, position: UDim2): TextLabel
+	local l = Instance.new("TextLabel")
+	l.BackgroundTransparency = 1
+	l.Text = text
+	l.Font = Enum.Font.GothamMedium
+	l.TextSize = 15
+	l.TextColor3 = Color3.new(1, 1, 1)
+	l.TextXAlignment = Enum.TextXAlignment.Left
+	l.Size = size
+	l.Position = position
+	l.Parent = parent
+	return l
+end
+
+local function makeButton(parent: Instance, text: string, size: UDim2, position: UDim2): TextButton
+	local b = Instance.new("TextButton")
+	b.Text = text
+	b.Font = Enum.Font.GothamBold
+	b.TextSize = 14
+	b.TextColor3 = Color3.new(1, 1, 1)
+	b.BackgroundColor3 = Color3.fromRGB(60, 60, 70)
+	b.Size = size
+	b.Position = position
+	b.Parent = parent
+	round(b, 6)
+	return b
+end
+
+local function makeRow(parent: Instance, labelText: string, order: number): (Frame, TextButton)
+	local row = Instance.new("Frame")
+	row.BackgroundTransparency = 1
+	row.Size = UDim2.new(1, -24, 0, 34)
+	row.LayoutOrder = order
+	row.Parent = parent
+	makeLabel(row, labelText, UDim2.new(0.55, 0, 1, 0), UDim2.new(0, 0, 0, 0))
+	local btn = makeButton(row, "", UDim2.new(0.42, 0, 1, 0), UDim2.new(0.58, 0, 0, 0))
+	return row, btn
+end
+
+---------------------------------------------------------------------
+-- GUI
+---------------------------------------------------------------------
+local gui = Instance.new("ScreenGui")
+gui.Name = "PlayerMenuGui"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true -- so the FOV circle is exactly screen-centered
+gui.Parent = playerGui
+
+-- FOV circle
+local fovCircle = Instance.new("Frame")
+fovCircle.AnchorPoint = Vector2.new(0.5, 0.5)
+fovCircle.Position = UDim2.new(0.5, 0, 0.5, 0)
+fovCircle.Size = UDim2.new(0, FOV_RADIUS * 2, 0, FOV_RADIUS * 2)
+fovCircle.BackgroundTransparency = 1
+fovCircle.Visible = false
+fovCircle.Parent = gui
+local fovCorner = Instance.new("UICorner")
+fovCorner.CornerRadius = UDim.new(0.5, 0)
+fovCorner.Parent = fovCircle
+local fovStroke = Instance.new("UIStroke")
+fovStroke.Color = Color3.new(1, 1, 1)
+fovStroke.Transparency = 0.6
+fovStroke.Thickness = 1.5
+fovStroke.Parent = fovCircle
+
+-- Small button to open the menu (handy on mobile)
+local openButton = makeButton(gui, "Menu", UDim2.new(0, 80, 0, 30), UDim2.new(0, 12, 1, -42))
+
+local menu = Instance.new("Frame")
+menu.Name = "Menu"
+menu.Size = UDim2.new(0, 320, 0, 0)
+menu.AutomaticSize = Enum.AutomaticSize.Y
+menu.Position = UDim2.new(0.5, -160, 0.5, -190)
+menu.BackgroundColor3 = Color3.fromRGB(30, 30, 36)
+menu.Visible = false
+menu.Parent = gui
+round(menu, 10)
+
+local layout = Instance.new("UIListLayout")
+layout.SortOrder = Enum.SortOrder.LayoutOrder
+layout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+layout.Padding = UDim.new(0, 8)
+layout.Parent = menu
+
+local pad = Instance.new("UIPadding")
+pad.PaddingBottom = UDim.new(0, 12)
+pad.Parent = menu
+
+-- Title bar (drag handle)
+local title = Instance.new("Frame")
+title.Size = UDim2.new(1, 0, 0, 38)
+title.BackgroundColor3 = Color3.fromRGB(45, 45, 54)
+title.LayoutOrder = 0
+title.Parent = menu
+round(title, 10)
+
+local titleLabel = makeLabel(title, "Player Menu", UDim2.new(1, -50, 1, 0), UDim2.new(0, 14, 0, 0))
+titleLabel.Font = Enum.Font.GothamBold
+titleLabel.TextSize = 16
+
+local closeButton = makeButton(title, "X", UDim2.new(0, 28, 0, 28), UDim2.new(1, -36, 0, 5))
+closeButton.BackgroundColor3 = Color3.fromRGB(150, 50, 50)
+
+-- Rows
+local _, highlightSwitch = makeRow(menu, "Player Highlight", 1)
+local _, highlightKeyButton = makeRow(menu, "Highlight Key", 2)
+local _, aimSwitch = makeRow(menu, "Aim Assist", 3)
+local _, aimToggleKeyButton = makeRow(menu, "Aim Toggle Key", 4)
+local _, aimHoldKeyButton = makeRow(menu, "Aim Hold Key", 5)
+local _, strengthButton = makeRow(menu, "Aim Strength", 6)
+local _, targetButton = makeRow(menu, "Aim Target", 7)
+local _, teamCheckSwitch = makeRow(menu, "Team Check", 8)
+local _, menuKeyButton = makeRow(menu, "Menu Key", 9)
+
+local hint = makeLabel(
+	menu,
+	"Hold the Aim Hold key to aim. Click a key button, then press a key or right/middle mouse. Esc cancels.",
+	UDim2.new(1, -24, 0, 48),
+	UDim2.new(0, 0, 0, 0)
+)
+hint.LayoutOrder = 10
+hint.TextSize = 12
+hint.TextColor3 = Color3.fromRGB(170, 170, 180)
+hint.TextWrapped = true
+hint.TextYAlignment = Enum.TextYAlignment.Top
+
+---------------------------------------------------------------------
+-- State / refresh
+---------------------------------------------------------------------
+local keyButtons: { [string]: TextButton } = {
+	Highlight = highlightKeyButton,
+	AimToggle = aimToggleKeyButton,
+	AimHold = aimHoldKeyButton,
+	Menu = menuKeyButton,
+}
+local listening: string? = nil
+
+local ON_COLOR = Color3.fromRGB(46, 160, 67)
+local OFF_COLOR = Color3.fromRGB(150, 50, 50)
+local EXTREME_COLOR = Color3.fromRGB(200, 40, 120)
+
+local function refresh()
+	highlightSwitch.Text = if highlightEnabled then "ON" else "OFF"
+	highlightSwitch.BackgroundColor3 = if highlightEnabled then ON_COLOR else OFF_COLOR
+
+	aimSwitch.Text = if aimEnabled then "ON" else "OFF"
+	aimSwitch.BackgroundColor3 = if aimEnabled then ON_COLOR else OFF_COLOR
+	fovCircle.Visible = aimEnabled
+
+	teamCheckSwitch.Text = if teamCheck then "ON" else "OFF"
+	teamCheckSwitch.BackgroundColor3 = if teamCheck then ON_COLOR else OFF_COLOR
+
+	local strength = STRENGTHS[strengthIndex]
+	strengthButton.Text = strength.name
+	strengthButton.BackgroundColor3 = if strength.value >= 1 then EXTREME_COLOR else Color3.fromRGB(60, 60, 70)
+	targetButton.Text = targetMode
+
+	for action, btn in keyButtons do
+		if listening == action then
+			btn.Text = "Press a key..."
+			btn.BackgroundColor3 = Color3.fromRGB(200, 150, 40)
+		else
+			btn.Text = (binds[action] :: EnumItem).Name
+			btn.BackgroundColor3 = Color3.fromRGB(60, 60, 70)
+		end
+	end
+end
+
+local function toggleHighlights()
+	highlightEnabled = not highlightEnabled
+	if highlightEnabled then
+		startHighlights()
+	else
+		stopHighlights()
+	end
+	refresh()
+end
+
+local function toggleAim()
+	aimEnabled = not aimEnabled
+	refresh()
+end
+
+local function setMenuVisible(visible: boolean)
+	menu.Visible = visible
+	if not visible then
+		listening = nil
+		refresh()
+	end
+end
+
+---------------------------------------------------------------------
+-- Button events
+---------------------------------------------------------------------
+highlightSwitch.Activated:Connect(toggleHighlights)
+aimSwitch.Activated:Connect(toggleAim)
+teamCheckSwitch.Activated:Connect(function()
+	teamCheck = not teamCheck
+	refresh()
+end)
+closeButton.Activated:Connect(function() setMenuVisible(false) end)
+openButton.Activated:Connect(function() setMenuVisible(not menu.Visible) end)
+
+strengthButton.Activated:Connect(function()
+	strengthIndex = strengthIndex % #STRENGTHS + 1
+	refresh()
+end)
+
+targetButton.Activated:Connect(function()
+	targetMode = if targetMode == "Head" then "Body" else "Head"
+	refresh()
+end)
+
+for action, btn in keyButtons do
+	btn.Activated:Connect(function()
+		listening = if listening == action then nil else action
+		refresh()
+	end)
+end
+
+---------------------------------------------------------------------
+-- Dragging
+---------------------------------------------------------------------
+local dragging = false
+local dragStart = Vector3.zero
+local startPos = menu.Position
+
+title.InputBegan:Connect(function(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch then
+		dragging = true
+		dragStart = input.Position
+		startPos = menu.Position
+		input.Changed:Connect(function()
+			if input.UserInputState == Enum.UserInputState.End then
+				dragging = false
+			end
+		end)
+	end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+	if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+		or input.UserInputType == Enum.UserInputType.Touch) then
+		local delta = input.Position - dragStart
+		menu.Position = UDim2.new(
+			startPos.X.Scale, startPos.X.Offset + delta.X,
+			startPos.Y.Scale, startPos.Y.Offset + delta.Y
+		)
+	end
+end)
+
+---------------------------------------------------------------------
+-- Keybinds
+---------------------------------------------------------------------
+local function matches(input: InputObject, bind: any): boolean
+	if (bind :: EnumItem).EnumType == Enum.KeyCode then
+		return input.KeyCode == bind
+	end
+	return input.UserInputType == bind
+end
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	-- Rebinding mode: next key (or right/middle mouse) becomes the new bind
+	if listening then
+		local newBind: any = nil
+		if input.UserInputType == Enum.UserInputType.Keyboard then
+			newBind = input.KeyCode
+		elseif input.UserInputType == Enum.UserInputType.MouseButton2
+			or input.UserInputType == Enum.UserInputType.MouseButton3 then
+			newBind = input.UserInputType
+		else
+			return
+		end
+
+		local action = listening
+		listening = nil
+		if newBind ~= Enum.KeyCode.Escape then
+			-- if another action already uses this input, swap them
+			for other, key in binds do
+				if other ~= action and key == newBind then
+					binds[other] = binds[action]
+				end
+			end
+			binds[action] = newBind
+		end
+		refresh()
+		return
+	end
+
+	-- Hold-to-aim should track even if a GUI "processed" the click
+	if matches(input, binds.AimHold) then
+		aimHeld = true
+	end
+
+	if gameProcessed then return end
+
+	if matches(input, binds.Highlight) then
+		toggleHighlights()
+	elseif matches(input, binds.AimToggle) then
+		toggleAim()
+	elseif matches(input, binds.Menu) then
+		setMenuVisible(not menu.Visible)
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+	if matches(input, binds.AimHold) then
+		aimHeld = false
+	end
+end)
+
+refresh()
